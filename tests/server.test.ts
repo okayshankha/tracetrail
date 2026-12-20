@@ -4,6 +4,7 @@ import path from 'path'
 import express from 'express'
 import request from 'supertest'
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
+import packageJson from '../package.json'
 import server, { TServerCreationPayload } from '../src/app/server'
 
 interface Call {
@@ -153,7 +154,7 @@ describe('TraceTrail UI server API', () => {
     expect(response.body.totalItems).toBe(1)
     expect(response.body.startIndex).toBe(1)
     expect(response.body.itemsPerPage).toBe(50)
-    expect(response.body.version).toBe('4.0.1')
+    expect(response.body.version).toBe(packageJson.version)
     expect(calls.find((call) => call.type === 'count')?.query).toEqual({})
   })
 
