@@ -17,11 +17,10 @@ import MethodFilterDropdown from './dropdowns/method.filter'
 import StatusCodeFilterDropdown from './dropdowns/status-code.filter'
 import { useNavigate } from 'react-router-dom'
 import _ from 'lodash'
-
-sessionStorage.clear()
+import { ClearAuthToken, GetAuthToken } from '../../helpers/auth'
 
 const REFRESH_IN_SECONDS = 5
-const FETCH_DATA_IN_PROGRESS = (Math.random() + 1).toString(36).substring(7)
+let IsFetchInProgress = false
 
 const MethodFilterDropdownValues = {
   ALL: '----ALL----',
@@ -52,58 +51,66 @@ export default function RequestList() {
 
   const FetchData = useCallback(
     async (startIndex = 1) => {
-      if (sessionStorage.getItem(FETCH_DATA_IN_PROGRESS) === 'true') {
+      if (IsFetchInProgress) {
         return
       }
 
-      sessionStorage.setItem(FETCH_DATA_IN_PROGRESS, 'true')
+      IsFetchInProgress = true
 
-      Api({
-        method: 'GET',
-        endpoint: requestLogs.baseURL + requestLogs.endpoint,
-        headers: {
-          authorization: `Bearer ${localStorage.getItem('token')}`,
-        },
-        params: _.omitBy(
-          {
-            startIndex,
-            method:
-              requestLogs.dropdowns.methodFilter.value !== 'ALL'
-                ? requestLogs.dropdowns.methodFilter.value
-                : null,
-            statusCode:
-              requestLogs.dropdowns.statusCodeFilter.value !== 'ALL'
-                ? requestLogs.dropdowns.statusCodeFilter.value
-                : null,
-          },
-          _.isNil,
-        ),
-      })
-        .then((requestLogList) => {
-          if (requestLogList.statusCode === 401) {
-            localStorage.clear()
-            navigate('/sign-in')
-          }
+      try {
+        const token = GetAuthToken()
+        const requestLogList = await Api({
+          method: 'GET',
+          endpoint: requestLogs.baseURL + requestLogs.endpoint,
+          headers: token
+            ? {
+                authorization: `Bearer ${token}`,
+              }
+            : undefined,
+          params: _.omitBy(
+            {
+              startIndex,
+              method:
+                requestLogs.dropdowns.methodFilter.value !== 'ALL'
+                  ? requestLogs.dropdowns.methodFilter.value
+                  : null,
+              statusCode:
+                requestLogs.dropdowns.statusCodeFilter.value !== 'ALL'
+                  ? requestLogs.dropdowns.statusCodeFilter.value
+                  : null,
+            },
+            _.isNil,
+          ),
+        })
 
-          dispatch(
-            RequestLogsActions.AddRecords({
-              startIndex: requestLogList.startIndex,
-              itemsPerPage: requestLogList.itemsPerPage,
-              totalItems: requestLogList.totalItems,
-              records: requestLogList.items,
-              version: requestLogList.version,
-            }),
-          )
-        })
-        .catch((error: Error) => {
-          console.log(error)
-        })
-        .finally(() => {
-          sessionStorage.setItem(FETCH_DATA_IN_PROGRESS, 'false')
-        })
+        if (requestLogList.statusCode === 401) {
+          ClearAuthToken()
+          navigate('/sign-in')
+          return
+        }
+
+        if (requestLogList.statusCode !== 200) {
+          return
+        }
+
+        dispatch(
+          RequestLogsActions.AddRecords({
+            startIndex: requestLogList.startIndex,
+            itemsPerPage: requestLogList.itemsPerPage,
+            totalItems: requestLogList.totalItems,
+            records: requestLogList.items,
+            version: requestLogList.version,
+          }),
+        )
+      } catch (error) {
+        console.log(error)
+      } finally {
+        IsFetchInProgress = false
+      }
     },
     [
       dispatch,
+      navigate,
       requestLogs.endpoint,
       requestLogs.dropdowns,
       requestLogs.baseURL,

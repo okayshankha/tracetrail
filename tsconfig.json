@@ -19,6 +19,8 @@
     "skipLibCheck": true
   },
   "exclude": [
+    "tests/**/*",
+    "vitest.config.mts",
     "commitlint.config.js",
     "dev/**/*",
     "dist/**/*",

@@ -1,10 +1,12 @@
-import { Connection, Document, Schema } from 'mongoose'
+import { Connection, Document, Model, Schema } from 'mongoose'
 
-interface ITraceTrail extends Document {
+export interface ITraceTrail extends Document {
   endpoint: string
   method: string
   statusCode: number
   timeTakenInMilliseconds: number
+  createdAt: Date
+  updatedAt: Date
   input: {
     headers: any
     params: any
@@ -17,7 +19,7 @@ interface ITraceTrail extends Document {
   }
 }
 
-const schema: Schema = new Schema<ITraceTrail>(
+const schema = new Schema<ITraceTrail>(
   {
     endpoint: String,
     method: String,
@@ -41,6 +43,10 @@ const schema: Schema = new Schema<ITraceTrail>(
   },
 )
 
-export default function (DB_CONNECTION: Connection) {
-  return DB_CONNECTION.model('TraceTrail', schema, 'tracetrail')
+schema.index({ updatedAt: 1 })
+schema.index({ method: 1, statusCode: 1 })
+schema.index({ endpoint: 1 })
+
+export default function (DB_CONNECTION: Connection): Model<ITraceTrail> {
+  return DB_CONNECTION.model<ITraceTrail>('TraceTrail', schema, 'tracetrail')
 }

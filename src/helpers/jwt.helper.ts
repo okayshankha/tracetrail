@@ -1,35 +1,74 @@
-import { resolve } from 'path'
+import { join, resolve } from 'path'
 import fs from 'fs'
-import jwt, { JwtPayload } from 'jsonwebtoken'
+import os from 'os'
 import crypto from 'crypto'
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from 'fs'
+import jwt, { JwtPayload } from 'jsonwebtoken'
 import { Logger } from '../core/logger'
 
 export interface IJwtHelperConstructorPayload {
   SECRET_KEY?: string
   JWT_EXPIRY_SECS?: number
+  KEY_DIR?: string
 }
 
-const DEFAULT_JWT_EXPIRY_SECS = 60 * 60
+const DEFAULT_JWT_EXPIRY_SECS = 60 * 60 * 24
+
+function EnsureKeyDirectory(keyDir: string) {
+  if (!fs.existsSync(keyDir)) {
+    fs.mkdirSync(keyDir, { recursive: true, mode: 0o700 })
+  }
+  try {
+    fs.chmodSync(keyDir, 0o700)
+  } catch {
+    // Best effort on platforms that do not support chmod
+  }
+}
+
+function LoadOrCreateSecret(keyDir: string): string {
+  EnsureKeyDirectory(keyDir)
+  const secretPath = join(keyDir, 'jwt.secret')
+
+  if (fs.existsSync(secretPath)) {
+    return fs.readFileSync(secretPath, 'utf8').trim()
+  }
+
+  const secret = crypto.randomBytes(32).toString('hex')
+  try {
+    fs.writeFileSync(secretPath, secret, { flag: 'wx', mode: 0o600 })
+    return secret
+  } catch (error: any) {
+    if (error?.code === 'EEXIST') {
+      return fs.readFileSync(secretPath, 'utf8').trim()
+    }
+    throw error
+  }
+}
 
 export default class JWTHelper {
   private SECRET_KEY: string
   private JWT_EXPIRY_SECS: number
-  private keyDir = resolve(__dirname, '..', '..', '.tracetrail/keys')
-  private publicKeyPath = resolve(`${this.keyDir}/rsa.pub`)
-  private privateKeyPath = resolve(`${this.keyDir}/rsa`)
+  private keyDir: string
+  private publicKeyPath: string
+  private privateKeyPath: string
   private publicKey: Buffer
   private privateKey: Buffer
 
   constructor({
-    SECRET_KEY = `SECRET_KEY_${Math.random().toString()}`,
+    SECRET_KEY,
     JWT_EXPIRY_SECS = DEFAULT_JWT_EXPIRY_SECS,
+    KEY_DIR,
   }: IJwtHelperConstructorPayload) {
-    this.SECRET_KEY = SECRET_KEY
+    this.keyDir =
+      KEY_DIR ||
+      process.env.TRACETRAIL_KEY_DIR ||
+      resolve(os.homedir(), '.tracetrail', 'keys')
+    this.publicKeyPath = resolve(this.keyDir, 'rsa.pub')
+    this.privateKeyPath = resolve(this.keyDir, 'rsa')
+    this.SECRET_KEY = SECRET_KEY || LoadOrCreateSecret(this.keyDir)
     this.JWT_EXPIRY_SECS = JWT_EXPIRY_SECS
-    this.GenerateKeys()
-    this.publicKey = readFileSync(this.publicKeyPath)
-    this.privateKey = readFileSync(this.privateKeyPath)
+    this.EnsureKeys()
+    this.publicKey = fs.readFileSync(this.publicKeyPath)
+    this.privateKey = fs.readFileSync(this.privateKeyPath)
   }
 
   /**
@@ -41,11 +80,10 @@ export default class JWTHelper {
     try {
       return jwt.verify(token, this.publicKey, {
         algorithms: ['RS256'],
-      }) as JwtPayload // Payload of jwt in this library would be valid standard object and not string.
-    } catch (error: any) {
-      Logger.error(error?.message ?? error)
+      }) as JwtPayload
+    } catch {
+      return null
     }
-    return null
   }
 
   /**
@@ -54,7 +92,7 @@ export default class JWTHelper {
    */
   GenerateToken(): string {
     return jwt.sign(
-      { key: Math.random().toString() },
+      { key: crypto.randomBytes(16).toString('hex') },
       { key: this.privateKey, passphrase: this.SECRET_KEY },
       {
         algorithm: 'RS256',
@@ -64,72 +102,88 @@ export default class JWTHelper {
   }
 
   /**
-   * Generates RSA Key Pairs for JWT authentication
-   * It will generate the keys only if the keys are not present.
+   * Generates RSA Key Pairs for JWT authentication.
+   * Keys are reused across restarts. They are regenerated only when missing
+   * or when they cannot be decrypted with the configured SECRET_KEY.
    */
-  GenerateKeys(retryCount = 0): void {
+  private EnsureKeys(retryCount = 0): void {
     try {
-      const keyDir = this.keyDir
-      const publicKeyPath = this.publicKeyPath
-      const privateKeyPath = this.privateKeyPath
+      EnsureKeyDirectory(this.keyDir)
 
-      const JWT_SECRET = this.SECRET_KEY
-
-      // Throw error if JWT_SECRET is not set
-      if (!JWT_SECRET) {
+      if (!this.SECRET_KEY) {
         throw new Error('JWT_SECRET is not defined.')
       }
 
-      // Check if config/keys exists or not
-      if (!existsSync(keyDir)) {
-        mkdirSync(keyDir, { recursive: true })
+      const bothKeysExist =
+        fs.existsSync(this.publicKeyPath) && fs.existsSync(this.privateKeyPath)
+
+      if (
+        bothKeysExist &&
+        VerifyExistingRSA(this.SECRET_KEY, this.privateKeyPath)
+      ) {
+        return
       }
 
-      // Check if PUBLIC and PRIVATE KEY exists else generate new
-      if (!existsSync(publicKeyPath) || !existsSync(privateKeyPath)) {
-        const result = crypto.generateKeyPairSync('rsa', {
-          modulusLength: 2048,
-          publicKeyEncoding: {
-            type: 'spki',
-            format: 'pem',
-          },
-          privateKeyEncoding: {
-            type: 'pkcs8',
-            format: 'pem',
-            cipher: 'aes-256-cbc',
-            passphrase: JWT_SECRET,
-          },
-        })
-
-        const { publicKey, privateKey } = result
-        writeFileSync(publicKeyPath, publicKey, { flag: 'wx' })
-        writeFileSync(privateKeyPath, privateKey, { flag: 'wx' })
+      if (bothKeysExist) {
         Logger.warn(
-          "New RSA key-pair has been generated. Don't worry, no action is needed from your end.",
+          'Existing RSA key-pair could not be decrypted with the configured SECRET_KEY. Regenerating key-pair.',
         )
       }
 
-      if (!VerifyExistingRSA(this.SECRET_KEY, privateKeyPath)) {
-        fs.unlinkSync(publicKeyPath)
-        fs.unlinkSync(privateKeyPath)
-
-        if (retryCount < 5) {
-          this.GenerateKeys(++retryCount)
+      for (const keyPath of [this.publicKeyPath, this.privateKeyPath]) {
+        if (fs.existsSync(keyPath)) {
+          fs.unlinkSync(keyPath)
         }
       }
+
+      const { publicKey, privateKey } = crypto.generateKeyPairSync('rsa', {
+        modulusLength: 2048,
+        publicKeyEncoding: {
+          type: 'spki',
+          format: 'pem',
+        },
+        privateKeyEncoding: {
+          type: 'pkcs8',
+          format: 'pem',
+          cipher: 'aes-256-cbc',
+          passphrase: this.SECRET_KEY,
+        },
+      })
+
+      fs.writeFileSync(this.publicKeyPath, publicKey, {
+        flag: 'wx',
+        mode: 0o600,
+      })
+      fs.writeFileSync(this.privateKeyPath, privateKey, {
+        flag: 'wx',
+        mode: 0o600,
+      })
+
+      try {
+        fs.chmodSync(this.publicKeyPath, 0o600)
+        fs.chmodSync(this.privateKeyPath, 0o600)
+      } catch {
+        // Best effort on platforms that do not support chmod
+      }
+
+      Logger.warn(
+        "New RSA key-pair has been generated. Don't worry, no action is needed from your end.",
+      )
     } catch (error) {
+      if (retryCount < 5) {
+        this.EnsureKeys(++retryCount)
+        return
+      }
       Logger.error(error)
+      throw error
     }
   }
 }
 
 function VerifyExistingRSA(passphrase: string, privateKeyPath: string) {
   try {
-    if (!existsSync(privateKeyPath)) {
-      const errorMessage =
-        "Private key doesn't exists in the specified path! If this issue persists then find a folder named .tracetrail in your root directory and delete it."
-      Logger.warn(errorMessage)
-      throw Error(errorMessage)
+    if (!fs.existsSync(privateKeyPath)) {
+      return false
     }
 
     const encryptedPrivateKey = fs.readFileSync(privateKeyPath).toString()
@@ -142,7 +196,7 @@ function VerifyExistingRSA(passphrase: string, privateKeyPath: string) {
     })
 
     return true
-  } catch (error) {
+  } catch {
     // If decryption fails, the passphrase is not valid
     return false
   }
