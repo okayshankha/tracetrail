@@ -1,12 +1,35 @@
-// install-react-ui.js
-const fs = require('fs');
-const { execSync } = require('child_process');
+const fs = require('fs')
+const path = require('path')
+const { spawnSync } = require('child_process')
 
-const reactUiDir = 'react-ui';
+const reactUiDir = path.join(__dirname, 'react-ui')
+const nodeModulesDir = path.join(reactUiDir, 'node_modules')
+const lockFile = path.join(reactUiDir, 'package-lock.json')
 
-if (fs.existsSync(reactUiDir)) {
-  console.log(`Found '${reactUiDir}' directory. Installing dependencies...`);
-  execSync(`cd ${reactUiDir} && npm ci --legacy-peer-deps --no-warnings`, { stdio: 'inherit' });
-} else {
-  console.log(`'${reactUiDir}' directory not found. Skipping postinstall script.`);
+if (!fs.existsSync(reactUiDir)) {
+  console.log("'react-ui' directory not found. Skipping postinstall script.")
+  process.exit(0)
+}
+
+if (fs.existsSync(nodeModulesDir)) {
+  console.log('React UI dependencies already installed. Skipping.')
+  process.exit(0)
+}
+
+console.log(`Found '${reactUiDir}' directory. Installing dependencies...`)
+
+const npmCommand = process.platform === 'win32' ? 'npm.cmd' : 'npm'
+const npmArgs = fs.existsSync(lockFile)
+  ? ['ci', '--legacy-peer-deps']
+  : ['install', '--legacy-peer-deps']
+
+const result = spawnSync(npmCommand, npmArgs, {
+  cwd: reactUiDir,
+  stdio: 'inherit',
+})
+
+if (result.status !== 0) {
+  console.warn(
+    'React UI dependency installation failed. Run `npm install --legacy-peer-deps` inside react-ui manually.',
+  )
 }

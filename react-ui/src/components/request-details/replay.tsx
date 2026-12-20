@@ -5,32 +5,54 @@ import { Selector as RequestLogsSelector } from '../../store/request-logs.store'
 import Api from '../../helpers/api'
 import { useState } from 'react'
 
+const SAFE_METHODS = ['GET', 'HEAD', 'OPTIONS']
+
 export default function Replay() {
   const requestLogs = useAppSelector(RequestLogsSelector)
 
   const [ApiCallInProgress, SetApiCallInProgress] = useState<boolean>(false)
 
   const onReplay = async () => {
-    if (requestLogs.selectedRecord) {
-      SetApiCallInProgress(true)
-      setTimeout(() => {
-        let serverBaseURL = requestLogs.baseURL.trim()
-        if (serverBaseURL !== '') {
-          serverBaseURL = new URL(requestLogs.baseURL).origin
-        }
+    const selectedRecord = requestLogs.selectedRecord
+    if (!selectedRecord || ApiCallInProgress) {
+      return
+    }
 
-        Api({
-          method: requestLogs.selectedRecord.method,
-          endpoint:
-            serverBaseURL +
-            '/' +
-            requestLogs.selectedRecord.endpoint.replace(/^\//, ''),
-          headers: requestLogs.selectedRecord.input.headers,
-          payload: requestLogs.selectedRecord.input.body,
-        }).then(() => {
-          setTimeout(() => SetApiCallInProgress(false), 500)
-        })
-      }, 100)
+    const method = selectedRecord.method ?? 'GET'
+
+    if (
+      !SAFE_METHODS.includes(method) &&
+      !window.confirm(
+        `Replay ${method} request to ${selectedRecord.endpoint}? This may have side effects.`,
+      )
+    ) {
+      return
+    }
+
+    SetApiCallInProgress(true)
+    try {
+      let serverBaseURL = requestLogs.baseURL.trim()
+      if (serverBaseURL !== '') {
+        try {
+          serverBaseURL = new URL(requestLogs.baseURL).origin
+        } catch {
+          serverBaseURL = serverBaseURL.replace(/\/$/, '')
+        }
+      }
+
+      const input = selectedRecord.input ?? {}
+
+      await Api({
+        method,
+        endpoint:
+          serverBaseURL + '/' + selectedRecord.endpoint.replace(/^\//, ''),
+        headers: input.headers,
+        payload: input.body,
+      })
+    } catch (error) {
+      console.log(error)
+    } finally {
+      setTimeout(() => SetApiCallInProgress(false), 500)
     }
   }
 

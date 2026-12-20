@@ -1,144 +1,156 @@
 import Dayjs from 'dayjs'
-import Agenda from 'agenda'
 import mongoose from 'mongoose'
-import OnFinished from 'on-finished'
+import { RequestHandler } from 'express'
 import { Logger } from './core/logger'
-import { JSONObject } from './@types/json'
-import TrailTraceModel from './models/trace.model'
-import { Request, Response, NextFunction } from 'express'
-import { MongoMemoryServer } from 'mongodb-memory-server'
+import TrailTraceModel, { ITraceTrail } from './models/trace.model'
+import { CreateMiddleware } from './core/middleware'
 import server, { TServerCreationPayload } from './app/server'
+import type { MongoMemoryServer } from 'mongodb-memory-server'
 
-// const events = require('events')
-// events.defaultMaxListeners = 30
+const CLEANUP_INTERVAL_MS = 24 * 60 * 60 * 1000
 
-const S = (payload: any) => JSON.parse(JSON.stringify(payload))
-
-let MONGO_MODEL: mongoose.Model<JSONObject>
-
-export function GetMongoModel() {
-  return MONGO_MODEL
+export interface TraceTrailOptions {
+  DB_CONNECTION_OPTIONS?: mongoose.ConnectOptions
+  AUTO_CLEAN_RECORDS_OLDER_THAN?: number
+  AUTO_CLEAN_RECORDS_OLDER_THAN_UNIT?: Dayjs.ManipulateType
+  USE_IN_MEMORY_DB?: boolean
+  MAX_PAYLOAD_BYTES?: number
+  REDACT_HEADERS?: string[]
+  REDACT_BODY_KEYS?: string[]
 }
 
 export class TraceTrail {
-  #agenda: Agenda | any
+  private connection: mongoose.Connection | null = null
+  private model: mongoose.Model<ITraceTrail> | null = null
+  private memoryServer: MongoMemoryServer | null = null
+  private cleanupTimer: NodeJS.Timeout | null = null
+  private readonly cleanupOlderThan: number
+  private readonly cleanupUnit: Dayjs.ManipulateType
 
-  constructor(
-    DB_CONNECTION_STRING?: string,
-    OPTIONS: {
-      DB_CONNECTION_OPTIONS?: JSONObject
-      AUTO_CLEAN_RECORDS_OLDER_THAN?: number
-      AUTO_CLEAN_RECORDS_OLDER_THAN_UNIT?: Dayjs.ManipulateType
-    } = {},
-  ) {
+  public readonly ready: Promise<void>
+  public readonly MiddleWare: RequestHandler
+
+  constructor(DB_CONNECTION_STRING?: string, OPTIONS: TraceTrailOptions = {}) {
     const {
-      DB_CONNECTION_OPTIONS = {
-        useNewUrlParser: true,
-        useUnifiedTopology: true,
-      },
+      DB_CONNECTION_OPTIONS = {},
       AUTO_CLEAN_RECORDS_OLDER_THAN = 60,
       AUTO_CLEAN_RECORDS_OLDER_THAN_UNIT = 'days',
+      USE_IN_MEMORY_DB = false,
+      MAX_PAYLOAD_BYTES,
+      REDACT_HEADERS,
+      REDACT_BODY_KEYS,
     } = OPTIONS
 
-    if (!MONGO_MODEL) {
-      const fn = () => {
-        const MONGO_CONN = mongoose.createConnection(
-          DB_CONNECTION_STRING || '',
-          DB_CONNECTION_OPTIONS,
-        )
-        MONGO_MODEL = TrailTraceModel(MONGO_CONN)
+    if (!DB_CONNECTION_STRING && !USE_IN_MEMORY_DB) {
+      throw new Error(
+        'TraceTrail requires a MongoDB connection string. Pass one to the constructor or set { USE_IN_MEMORY_DB: true } for local development.',
+      )
+    }
 
-        if (AUTO_CLEAN_RECORDS_OLDER_THAN) {
-          this.#agenda = new Agenda({
-            db: {
-              address: DB_CONNECTION_STRING || '',
-              options: DB_CONNECTION_OPTIONS,
-              collection: 'tracetrailJobs',
-            },
-          })
-          this.#agenda.define('AUTO_CLEAN_RECORDS', async () => {
-            await MONGO_MODEL.deleteMany({
-              updatedAt: {
-                $lt: Dayjs()
-                  .subtract(
-                    AUTO_CLEAN_RECORDS_OLDER_THAN,
-                    AUTO_CLEAN_RECORDS_OLDER_THAN_UNIT,
-                  )
-                  .toDate(),
-              },
-            })
-          })
+    this.cleanupOlderThan = AUTO_CLEAN_RECORDS_OLDER_THAN
+    this.cleanupUnit = AUTO_CLEAN_RECORDS_OLDER_THAN_UNIT
 
-          this.#agenda.start().then(() => {
-            this.#agenda.every('24 hours', 'AUTO_CLEAN_RECORDS')
-          })
-        }
-      }
+    this.MiddleWare = CreateMiddleware({
+      onRecord: async (record) => {
+        await this.ready
+        await this.GetModel().insertMany([record as unknown as ITraceTrail])
+      },
+      maxPayloadBytes: MAX_PAYLOAD_BYTES,
+      redactHeaders: REDACT_HEADERS,
+      redactBodyKeys: REDACT_BODY_KEYS,
+    })
 
-      if (!DB_CONNECTION_STRING) {
-        MongoMemoryServer.create({
-          instance: {
-            dbName: 'tracetrail',
-          },
-        }).then((mongod) => {
-          DB_CONNECTION_STRING = mongod.getUri() + 'tracetrail'
-          fn()
-        })
-      } else {
-        fn()
-      }
+    this.ready = this.Initialize(DB_CONNECTION_STRING, DB_CONNECTION_OPTIONS)
+    this.ready.catch((error) => {
+      Logger.error(
+        `TraceTrail initialization failed: ${error?.message ?? error}`,
+      )
+    })
+  }
+
+  private async Initialize(
+    DB_CONNECTION_STRING?: string,
+    DB_CONNECTION_OPTIONS: mongoose.ConnectOptions = {},
+  ) {
+    let connectionString = DB_CONNECTION_STRING
+
+    if (!connectionString) {
+      const { MongoMemoryServer } = await import('mongodb-memory-server')
+      this.memoryServer = await MongoMemoryServer.create({
+        instance: { dbName: 'tracetrail' },
+      })
+      const baseUri = this.memoryServer.getUri()
+      connectionString = baseUri.endsWith('/')
+        ? `${baseUri}tracetrail`
+        : `${baseUri}/tracetrail`
+    }
+
+    const connection = mongoose.createConnection(
+      connectionString,
+      DB_CONNECTION_OPTIONS,
+    )
+    await connection.asPromise()
+    this.connection = connection
+    this.model = TrailTraceModel(connection)
+
+    if (this.cleanupOlderThan && this.cleanupOlderThan > 0) {
+      await this.RunCleanup()
+      this.cleanupTimer = setInterval(() => {
+        void this.RunCleanup()
+      }, CLEANUP_INTERVAL_MS)
+      this.cleanupTimer.unref?.()
     }
   }
 
-  MiddleWare(req: Request, res: Response, next: NextFunction) {
-    res.__tracetrail_started_at = Dayjs().toDate()
-    res.__tracetrail_json = res?.json
-    res.json = function (payload: JSONObject) {
-      this.__tracetrail_requestOverview = {
-        endpoint: req.originalUrl.toString(),
-        method: req.method.toString(),
-        input: {
-          headers: req.headers,
-          query: req.query,
-          body: req.body,
-        },
-        output: {
-          headers: res.getHeaders(),
-          body: payload,
-        },
-      }
-      return res.__tracetrail_json(payload)
+  private GetModel(): mongoose.Model<ITraceTrail> {
+    if (!this.model) {
+      throw new Error('TraceTrail is not ready yet.')
     }
-
-    OnFinished(res, async function (error, res: Response) {
-      try {
-        if (error) {
-          Logger.error(error)
-          return
-        }
-
-        if (res.__tracetrail_requestOverview) {
-          res.__tracetrail_requestOverview.statusCode = res.statusCode
-          const timeTakenInMilliseconds = Dayjs().diff(
-            res.__tracetrail_started_at,
-            'milliseconds',
-          )
-          res.__tracetrail_requestOverview.timeTakenInMilliseconds =
-            +timeTakenInMilliseconds
-          await MONGO_MODEL.insertMany([S(res.__tracetrail_requestOverview)])
-        }
-      } catch (error) {
-        Logger.error(error)
-      }
-    })
-
-    next()
+    return this.model
   }
 
-  UI(params?: Omit<TServerCreationPayload, 'MONGO_MODEL'>) {
-    // console.log('server => MONGO_MODEL', MONGO_MODEL)
-    return server({
-      ...params,
-    })
+  private async RunCleanup() {
+    if (!this.cleanupOlderThan || this.cleanupOlderThan <= 0) {
+      return
+    }
+    try {
+      await this.GetModel().deleteMany({
+        updatedAt: {
+          $lt: Dayjs()
+            .subtract(this.cleanupOlderThan, this.cleanupUnit)
+            .toDate(),
+        },
+      })
+    } catch (error) {
+      Logger.error(error)
+    }
+  }
+
+  UI(params?: TServerCreationPayload) {
+    return server(
+      {
+        ...params,
+      },
+      {
+        getModel: () => this.GetModel(),
+        ready: this.ready,
+      },
+    )
+  }
+
+  async close(): Promise<void> {
+    if (this.cleanupTimer) {
+      clearInterval(this.cleanupTimer)
+      this.cleanupTimer = null
+    }
+    if (this.connection) {
+      await this.connection.close().catch((error) => Logger.error(error))
+      this.connection = null
+      this.model = null
+    }
+    if (this.memoryServer) {
+      await this.memoryServer.stop().catch((error) => Logger.error(error))
+      this.memoryServer = null
+    }
   }
 }
