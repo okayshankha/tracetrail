@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import Api from '../../helpers/api'
+import { GetAuthToken, SetAuthToken } from '../../helpers/auth'
 import { useAppSelector } from '../../app/hooks'
 import { useNavigate } from 'react-router-dom'
 import { Selector as RequestLogsSelector } from '../../store/request-logs.store'
@@ -17,7 +18,7 @@ export default function LoginPage() {
   const requestLogs = useAppSelector(RequestLogsSelector)
 
   useEffect(() => {
-    if (localStorage.getItem('token')) {
+    if (GetAuthToken()) {
       navigate('/')
     }
   }, [])
@@ -41,7 +42,7 @@ export default function LoginPage() {
     })
       .then((response) => {
         if (response.statusCode === 200) {
-          localStorage.setItem('token', response.token)
+          SetAuthToken(response.token)
 
           Store.addNotification({
             title: 'Success!',

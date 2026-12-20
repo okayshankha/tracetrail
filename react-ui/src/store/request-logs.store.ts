@@ -1,6 +1,18 @@
 import { createSlice, PayloadAction } from '@reduxjs/toolkit'
 import { RootState } from '../app/store'
 
+export interface TraceRecord {
+  _id: string
+  endpoint: string
+  method: string
+  statusCode: number
+  timeTakenInMilliseconds: number
+  createdAt: string
+  updatedAt?: string
+  input: Record<string, any>
+  output: Record<string, any>
+}
+
 export interface RequestLogState {
   npm: {
     npmUrl: string
@@ -14,11 +26,11 @@ export interface RequestLogState {
   startIndex: number
   itemsPerPage: number
   totalItems: number
-  selectedRecord: any
+  selectedRecord: TraceRecord | null
   baseURL: string
   endpoint: string
   loginEndpoint: string
-  records: any[]
+  records: TraceRecord[]
   dropdowns: {
     methodFilter: {
       visible: boolean
@@ -31,15 +43,23 @@ export interface RequestLogState {
   }
 }
 
+export interface AddRecordsPayload {
+  startIndex?: number
+  itemsPerPage?: number
+  totalItems?: number
+  records?: TraceRecord[]
+  version?: string
+}
+
 /**
  *
  * If you need specific endpoint for local development,
  * create .env in the project root folder and add the following line
  *
- * REACT_APP_API_BASE_URL=http://localhost:4444/tracetrail/
+ * VITE_API_BASE_URL=http://localhost:4444/tracetrail/
  *
  */
-const BASE_URL = process.env.REACT_APP_API_BASE_URL ?? ''
+const BASE_URL = import.meta.env.VITE_API_BASE_URL ?? ''
 
 const initialState: RequestLogState = {
   npm: {
@@ -71,19 +91,11 @@ const initialState: RequestLogState = {
   baseURL: BASE_URL,
 }
 
-export function FindRecordById(records: any[], id: string) {
-  const existingRecord: { index: number; record: any } | undefined =
-    records.find((e, index) => {
-      if (e._id === id) {
-        return {
-          index,
-          record: e,
-        }
-      } else {
-        return null
-      }
-    })
-  return existingRecord
+export function FindRecordById(
+  records: TraceRecord[],
+  id: string,
+): TraceRecord | undefined {
+  return records.find((record) => record._id === id)
 }
 
 export const RequestLogsSlice = createSlice({
@@ -97,31 +109,38 @@ export const RequestLogsSlice = createSlice({
       state.startIndex = state.startIndex - state.itemsPerPage
     },
 
-    AddRecords: (state, action: PayloadAction<any>) => {
-      const { startIndex, itemsPerPage, totalItems, records, version } =
-        action.payload
+    AddRecords: (state, action: PayloadAction<AddRecordsPayload>) => {
+      const {
+        startIndex = 1,
+        itemsPerPage = 0,
+        totalItems = 0,
+        records = [],
+        version,
+      } = action.payload
       state.records = records
       state.startIndex = startIndex
       state.totalItems = totalItems
       state.itemsPerPage = itemsPerPage
       state.lastUpdated = Date.now()
 
-      state.npm.currentPackageVersion = version
+      if (version) {
+        state.npm.currentPackageVersion = version
+      }
       if (state.npm.latestPackageVersion) {
         state.npm.showVersionUpdateBanner =
           state.npm.currentPackageVersion !== state.npm.latestPackageVersion
       }
 
-      if (records?.length > 0) {
+      if (records.length > 0) {
         state.prevStartIndex = state.startIndex
       } else {
         state.startIndex = state.prevStartIndex
       }
     },
 
-    SetSelectedRecord: (state, action: PayloadAction<any>) => {
-      const _request: any = action.payload
-      state.selectedRecord = FindRecordById(state.records, _request)
+    SetSelectedRecord: (state, action: PayloadAction<string>) => {
+      state.selectedRecord =
+        FindRecordById(state.records, action.payload) ?? null
     },
 
     SetMethodFilterDropdownVisibility: (
